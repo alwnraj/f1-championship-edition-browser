@@ -42,7 +42,8 @@ HOOKS = {0x3FB310: "camera_projection_hook",   # camera projection and frustum, 
          0x12E6D4: "penalty_tick_hook", 0x130EAC: "penalty_flags_hook",
          0x120658: "penalty_issue_hook", 0x151BDC: "penalty_pitbox_hook",
          0x10CBBC: "mechanical_failures_hook",   # hle_penalties.cpp
-         0x10D3E8: "tyre_mount_hook",   # hle_mfd.cpp
+         0x33DA38: "pit_prompt_draw_hook",  # hle_mfd.cpp: retail button icons and countdowns
+         0x158DAC: "pit_crew_state_hook", 0x10D3E8: "tyre_mount_hook",   # hle_mfd.cpp
          0x3574C0: "controller_update_hook",   # hle_rumble.cpp
          0x36F0E8: "playercam_update_hook", 0x36F79C: "playercam_setcam_hook",   # hle_camera.cpp
          0x36DEFC: "camshake_hook", 0x36C764: "camshake2_hook", 0x36DA0C: "camshake3_hook", 0x36DC3C: "camshake3_hook",
@@ -54,6 +55,10 @@ HOOKS = {0x3FB310: "camera_projection_hook",   # camera projection and frustum, 
          0x551FC4: "job_queue_hook", 0x54FEF0: "job_pool_hook"}   # hle_geom.cpp: the frame job buffers get more room
 # debug probes: runtime code called with the context before the instruction at that address
 PROBES = {0x1187EC: "probe_1187ec", 0x11B05C: "probe_11b05c",   # hle_physics.cpp
+          0xEE17C: "pit_speed_probe", 0xEE20C: "pit_speed_probe", 0xEE2BC: "pit_speed_probe",
+          0x11C698: "pit_motion_probe",
+          0x1516E0: "auto_pit_time_probe",  # player service duration before conversion to ticks
+          0x1516B8: "auto_pit_probe", 0x121914: "auto_pit_probe", 0x151720: "auto_pit_probe",  # hle_mfd.cpp
           0x249518: "shake_tick_probe", 0x249B38: "shake_tick_probe",   # hle_physics.cpp: before a main loop tick
           0x249550: "shake_frame_probe", 0x249B40: "shake_frame_probe",   # and after the frame's last tick
           0x249504: "replay_ticks_probe", 0x249654: "replay_ticks_probe",   # hle_replay.cpp: the frame's tick count

@@ -291,17 +291,20 @@
   <div class="loader-bar"><div class="loader-fill det" id="load-fill"></div></div>
   <div id="load-msg">Loading engine...</div>
   <div class="load-hint" id="load-hint">
-    <span><span class="kbd">Enter</span> Select</span>
+    <span><span class="kbd">Enter</span>/<span class="kbd">Space</span> Select</span>
     <span><span class="kbd">Esc</span>/<span class="kbd">Del</span> Back</span>
     <span><span class="kbd">WASD</span>/<span class="kbd">Arrows</span> Drive</span>
     <span><span class="kbd">Q</span>/<span class="kbd">E</span> Shift</span>
     <span><span class="kbd">I/J/K/L</span> Cam Orbit</span>
     <span><span class="kbd">B</span> Look Back</span>
     <span><span class="kbd">C</span> Cam</span>
-    <span><span class="kbd">F5</span> Pit Tyre</span>
-    <span><span class="kbd">F6</span> TC</span>
-    <span><span class="kbd">F7</span> ABS</span>
-    <span><span class="kbd">F3</span> FPS</span>
+    <span><span class="kbd">T</span>/<span class="kbd">Y</span> Pit Tyre</span>
+    <span><span class="kbd">G</span> TC</span>
+    <span><span class="kbd">H</span> ABS</span>
+    <span><span class="kbd">V</span> FPS</span>
+    <span><span class="kbd">O</span> Options</span>
+    <span><span class="kbd">U</span> Fullscreen</span>
+    <span><span class="kbd">M</span> Mute</span>
   </div>
 </div>
 
@@ -398,7 +401,7 @@
     lite:      { name: 'Lite',       scale: '576p',      aniso: '0',  extra: { F1CE_MSAA: '1', F1CE_SHADOW_RES: '0.5', F1CE_CUBE_RES: '0.5', F1CE_CAR_LOD: '0.25', F1CE_REFLECTIONS: '0', F1CE_POSTFX: '0', F1CE_CROWD: '0', F1CE_TEX_RES: '1', F1CE_CACHE_MB: '48' } },
     ultralite: { name: 'Ultra Lite', scale: '480p',      aniso: '0',  extra: { F1CE_MSAA: '1', F1CE_SHADOW_RES: '0.25', F1CE_CUBE_RES: '0.25', F1CE_CAR_LOD: '0.25', F1CE_REFLECTIONS: '0', F1CE_POSTFX: '0', F1CE_CROWD: '0', F1CE_TEX_RES: '2', F1CE_CACHE_MB: '32' } },
   };
-  const autoQuality = () => (isMobile || (navigator.hardwareConcurrency || 8) <= 4 ? 'lite' : 'ultra');
+  const autoQuality = () => 'lite';
   const loadCfg = () => {
     try {
       const s = JSON.parse(localStorage.getItem(CFG_KEY) || '{}');
@@ -421,6 +424,7 @@
         drv: s.drv || PROFILES[0].drv,
         tag: s.tag || PROFILES[0].tag,
         scale: (forced || fresh || !s.scale) ? P.scale : s.scale,
+        autoPits: s.autoPits !== false,
         fps60: !!s.fps60,
         muted: !!s.muted,
         steer: ['0', '1', '2'].includes(s.steer) ? s.steer : '1',
@@ -431,7 +435,7 @@
       };
     } catch (e) {
       console.warn('[cfg] load failed:', e);
-      return { quality: isMobile ? 'lite' : 'ultra', profile: PROFILES[0].dir, drv: PROFILES[0].drv, tag: PROFILES[0].tag, scale: isMobile ? '576p' : '1920x1080', fps60: false, muted: false, steer: '1', kerbs: '2', aniso: isMobile ? '0' : '16', fpsHud: false };
+      return { autoPits: true, quality: 'lite', profile: PROFILES[0].dir, drv: PROFILES[0].drv, tag: PROFILES[0].tag, scale: '576p', fps60: false, muted: false, steer: '1', kerbs: '2', aniso: '0', fpsHud: false };
     }
   };
   const saveCfg = c => {
@@ -808,10 +812,27 @@
       canvas.focus?.();
     }
   };
+  const toggleSound = () => {
+    cfg.muted = !cfg.muted;
+    globalThis.fceMuted = !!cfg.muted;
+    saveCfg(cfg);
+    if (globalThis.fceAudio) {
+      if (cfg.muted) globalThis.fceAudio.suspend().catch(e => console.warn('[audio] suspend:', e));
+      else globalThis.fceAudio.resume().catch(e => console.warn('[audio] resume:', e));
+    }
+  };
   ovBtn.onclick = () => toggleOv(!ov.classList.contains('on'));
   addEventListener('keydown', e => {
     if (e.code === 'Escape' && ov.classList.contains('on')) { e.stopPropagation(); toggleOv(false); }
-    else if (e.code === 'F3' && !e.repeat && !window.fceLobbyOpen && document.activeElement?.tagName !== 'INPUT') {
+    else if (e.code === 'KeyO' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !window.Module?.fceGetTyping?.() && document.activeElement?.tagName !== 'INPUT') {
+      e.preventDefault(); e.stopPropagation(); toggleOv(!ov.classList.contains('on'));
+      if (ov.classList.contains('on')) ov.querySelector('button')?.focus();
+    } else if (e.code === 'KeyU' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !window.fceLobbyOpen && !window.Module?.fceGetTyping?.() && document.activeElement?.tagName !== 'INPUT') {
+      e.preventDefault(); e.stopPropagation();
+      if (document.fullscreenElement) document.exitFullscreen?.(); else document.documentElement.requestFullscreen?.();
+    } else if (e.code === 'KeyM' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !window.fceLobbyOpen && !window.Module?.fceGetTyping?.() && document.activeElement?.tagName !== 'INPUT') {
+      e.preventDefault(); e.stopPropagation(); toggleSound();
+    } else if ((e.code === 'KeyV' || e.code === 'F3') && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !window.fceLobbyOpen && !window.Module?.fceGetTyping?.() && document.activeElement?.tagName !== 'INPUT') {
       cfg.fpsHud = !cfg.fpsHud; saveCfg(cfg);
       if (ov.classList.contains('on')) renderOv();
     }
@@ -901,7 +922,7 @@
     add('button', '8x AF', cfg.aniso === '8' ? 'sel h' : 'h', () => { cfg.aniso = '8'; saveCfg(cfg); relaunchCurrent(); });
     add('button', '4x AF', cfg.aniso === '4' ? 'sel h' : 'h', () => { cfg.aniso = '4'; saveCfg(cfg); relaunchCurrent(); });
     add('button', 'AF off', cfg.aniso === '0' ? 'sel h' : 'h', () => { cfg.aniso = '0'; saveCfg(cfg); relaunchCurrent(); });
-    add('button', cfg.fpsHud ? 'FPS HUD: On (F3)' : 'FPS HUD: Off (F3)', cfg.fpsHud ? 'sel' : '', () => {
+    add('button', cfg.fpsHud ? 'FPS HUD: On (V)' : 'FPS HUD: Off (V)', cfg.fpsHud ? 'sel' : '', () => {
       cfg.fpsHud = !cfg.fpsHud; saveCfg(cfg);
       if (window.Module?.fceToggleFps) window.Module.fceToggleFps();
       else relaunchCurrent();
@@ -913,6 +934,18 @@
       toggleOv(false);
     });
 
+    if (!onlineImage) {
+      add('h4', 'Pit Stops');
+      for (const [auto, label] of [[true, 'Automatic'], [false, 'Interactive']]) {
+        add('button', label, cfg.autoPits === auto ? 'sel h' : 'h', () => {
+          cfg.autoPits = auto;
+          saveCfg(cfg);
+          window.Module?._f1ce_set_auto_pits?.(+auto);
+          renderOv();
+        });
+      }
+      add('p', 'Choose before pit entry. Both modes use your T/Y or D-pad tyre choice.');
+    }
     add('h4', 'Steering Feel');
     for (const [v, lbl] of [['1', 'Responsive'], ['2', 'Direct'], ['0', 'Classic']]) {
       add('button', lbl, cfg.steer === v ? 'sel t' : 't', () => { cfg.steer = v; saveCfg(cfg); relaunchCurrent(); });
@@ -924,17 +957,10 @@
 
     add('h4', 'Sound & Input');
     add('button', cfg.muted ? 'Sound: Muted' : 'Sound: On', cfg.muted ? 'sel h' : 'h', () => {
-      cfg.muted = !cfg.muted;
-      globalThis.fceMuted = !!cfg.muted;
-      saveCfg(cfg);
-      if (globalThis.fceAudio) {
-        if (cfg.muted) globalThis.fceAudio.suspend().catch(e => console.warn('[audio] suspend:', e));
-        else globalThis.fceAudio.resume().catch(e => console.warn('[audio] resume:', e));
-      }
-      renderOv();
+      toggleSound(); renderOv();
     });
     const typing = !!window.Module?.fceGetTyping?.();
-    add('button', typing ? 'Type: ON (F2)' : 'Type (F2)', typing ? 'sel h' : 'h', () => {
+    add('button', typing ? 'Type: ON (`)' : 'Type (`)', typing ? 'sel h' : 'h', () => {
       window.Module?.fceSetTyping?.(!typing); renderOv();
     });
 
@@ -955,12 +981,29 @@
       add('h4', 'Controls & Track MFD');
       const keys = add('div', null, 'ov-keys');
       for (const [k, v] of [
-        ['WASD / Arrows', 'Drive / Steer'], ['Q / E', 'Shift Down / Up'],
+        ['WASD / Arrows', 'Drive / Steer'], ['1 / 2 (or Ctrl / Shift)', 'Shift Down / Up (L2 / R2)'],
+        ['Q / E', 'L1 / R1 (Pit crew / Look back)'], ['Tab', 'Pit request (Select)'],
+        ['Space / F / C', 'Pit crew Cross / Square / Triangle'],
         ['I / J / K / L', 'Cam Orbit'], ['B / C', 'Look Back / Cam'],
-        ['F5 / F6 / F7', 'Pit Tyre / TC / ABS'], ['F3', 'FPS HUD'],
+        ['T / Y', 'Next / previous pit tyre'], ['G / H', 'Traction control / ABS'],
+        ['V / O / U / M', 'FPS / options / fullscreen / mute'], ['`', 'Toggle typing mode'],
       ]) {
         const b = document.createElement('b'), s = document.createElement('span');
         b.textContent = k; s.textContent = v; keys.append(b, s);
+      }
+      add('h4', '8BitDo Pro 2 (Gamepad)');
+      const padKeys = add('div', null, 'ov-keys');
+      for (const [k, v] of [
+        ['Left Stick / R2 / L2', 'Steer / Throttle / Brake'],
+        ['B (Bot) / A (Right)', 'PS3 Cross (Select) / Circle (Back)'],
+        ['Y (Left) / X (Top)', 'PS3 Square / Triangle (Camera)'],
+        ['L1 / R1 / L2 / R2', 'Pit crew 4 wheels (FL/FR/RL/RR)'],
+        ['SELECT / START', 'Pit request / Pause'],
+        ['D-Pad (on track)', 'Up SOFT · Dn HARD · Lt INTER · Rt WET'],
+        ['Right Stick', 'Chase-cam orbit'],
+      ]) {
+        const b = document.createElement('b'), s = document.createElement('span');
+        b.textContent = k; s.textContent = v; padKeys.append(b, s);
       }
     }
     add('small', 'Profile, display & handling changes reload the game.');
@@ -2284,6 +2327,7 @@
   }
 
   window.Module = {
+    onRuntimeInitialized: () => { if (!onlineImage) Module._f1ce_set_auto_pits(+cfg.autoPits); },
     fcePresent: present,
     fceBootEnv: bootEnv,
     fceBootPreload: bootPreloadPromise,

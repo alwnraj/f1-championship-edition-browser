@@ -222,7 +222,7 @@ def main() -> int:
         "index.html has no #launcher/autopilot slop and 5 real BCES00005 profiles are staged in data.cmake",
     )
 
-    # 11. OWNER visual & CPU fidelity bar: FORCE_INLINE active, no -Oz outlining, 1080p + 4x MSAA + Motion Blur default, direct present
+    # 11. Lite default, with the original Ultra option retained and direct presentation.
     ppu_h = (ROOT / "src/runtime/ppu_runtime.h").read_text()
     cmake_active = "\n".join(l.split("#", 1)[0] for l in (ROOT / "src/CMakeLists.txt").read_text().splitlines())
     data_cmake_active = "\n".join(l.split("#", 1)[0] for l in data_cmake.splitlines())
@@ -231,7 +231,8 @@ def main() -> int:
         and "-Oz" not in cmake_active
         and "-Oz" not in data_cmake_active
         and "name: 'Ultra',      scale: '1920x1080', aniso: '16'" in index_html
-        and "ENV['F1CE_SCALE'] = '1920x1080'" in pre_web
+        and "ENV['F1CE_SCALE'] = '576p'" in pre_web
+        and "const autoQuality = () => 'lite'" in index_html
         and "F1CE_NO_MSAA" not in index_html
         and "F1CE_MOTION_BLUR" not in index_html
         and "queuedBmp" not in index_html
@@ -239,7 +240,7 @@ def main() -> int:
     check(
         "visual-and-cpu-fidelity-intact",
         fidelity_ok,
-        "FORCE_INLINE active, no -Oz outlining, 1920x1080 + 4x MSAA + Motion Blur default, direct zero-drop present",
+        "Lite defaults to 576p, Ultra remains available, and direct presentation is retained",
     )
 
     # 12. Tracked repo footprint <= 50% of 29,261,248 B baseline and spu_blocks.bin.z exists

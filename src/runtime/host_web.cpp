@@ -48,8 +48,10 @@ extern "C" int __clock_gettime(clockid_t clk, struct timespec* ts) {
 }
 extern "C" int clock_gettime(clockid_t clk, struct timespec* ts) { return __clock_gettime(clk, ts); }
 
-bool player_driving();   // hle_mfd.cpp
-float player_speed();    // hle_mfd.cpp: the player's car speed, for the pad log's read-out
+bool player_driving();      // hle_mfd.cpp
+bool player_in_pit_lane();  // hle_mfd.cpp: active pit-lane/box AI takeover (unpaused), so Escape still pauses
+bool player_in_pit_guide(); // hle_mfd.cpp: pit-lane entry & pit box (unpaused), for pit-crew button guide OSD
+float player_speed();       // hle_mfd.cpp: the player's car speed, for the pad log's read-out
 void online_auto_pad(u16& digital1, u16& digital2, u16 pressure[12]);   // hle_online_qa.cpp
 void mfd_key_tyre(int delta);   // hle_mfd.cpp: F5 / Shift+F5 next pit tyre
 void mfd_key_tc();              // hle_mfd.cpp: F6 live traction control cycle
@@ -91,10 +93,15 @@ struct RawPad {
     float lx = 0, ly = 0, rx = 0, ry = 0;    // sticks, -1 left/up .. 1 right/down (W3C standard mapping)
     float lt = 0, rt = 0;                    // triggers, 0 released .. 1 fully pressed
     u32 buttons = 0;                         // bit i = button i of the W3C standard mapping
+    u32 flags = 0;                           // bit 0: gamepad connected, bit 1: 8BitDo Pro 2
 };
+static_assert(offsetof(RawPad, buttons) == 32 && offsetof(RawPad, flags) == 36);
 RawPad g_raw_pad;
+// 0 = keyboard, 1 = generic gamepad, 2 = 8BitDo Pro 2 (used by the pit-box button guide OSD)
+std::atomic<int> g_input_kind{0};
 constexpr int PAD_DEADZONE = 12;   // % of a stick's travel that never steers (drift and thumb rest)
-constexpr int PAD_TRIGGER = 25;    // % of a trigger's travel at which it presses its digital button
+constexpr int PAD_TRIGGER = 25;    // % of a trigger's travel at which it presses its digital button while driving
+constexpr int PAD_TRIGGER_QTE = 15; // lower trigger threshold in menus / pit box QTE (digital clicks also fire immediately)
 
 // the pad's buttons: W3C standard index -> CellPad word / bit / pressure slot
 struct PadButton { u8 w3c, word; u16 bit; s8 idx; };
@@ -112,7 +119,7 @@ bool raw_pad_read(RawPad& out) {
         const u32 a = g_raw_pad.seq.load(std::memory_order_acquire);
         if (a & 1u) continue;
         out.lx = g_raw_pad.lx; out.ly = g_raw_pad.ly; out.rx = g_raw_pad.rx; out.ry = g_raw_pad.ry;
-        out.lt = g_raw_pad.lt; out.rt = g_raw_pad.rt; out.buttons = g_raw_pad.buttons;
+        out.lt = g_raw_pad.lt; out.rt = g_raw_pad.rt; out.buttons = g_raw_pad.buttons; out.flags = g_raw_pad.flags;
         out.stamp.store(g_raw_pad.stamp.load(std::memory_order_relaxed), std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (g_raw_pad.seq.load(std::memory_order_relaxed) == a) return out.stamp.load(std::memory_order_relaxed) != 0;
@@ -169,7 +176,7 @@ bool pad_test_read(double now, RawPad& out) {
     for (const PadStep& s : v) if (now >= s.t) hit = &s;
     if (!hit) return false;
     out.lx = hit->lx; out.ly = hit->ly; out.rx = hit->rx; out.ry = hit->ry;
-    out.lt = hit->lt; out.rt = hit->rt; out.buttons = hit->buttons;
+    out.lt = hit->lt; out.rt = hit->rt; out.buttons = hit->buttons; out.flags = 1;
     out.stamp.store(1);
     return true;
 }
@@ -180,10 +187,18 @@ bool pad_test_read(double now, RawPad& out) {
 void pad_apply(const RawPad& r, host::PadState& p, bool drive) {
     auto trigger = [](float v) { return (u16)std::lround(std::clamp(v, 0.0f, 1.0f) * 255); };
     const u16 on_at = (u16)(PAD_TRIGGER * 255 / 100);
+    const u16 qte_at = (u16)(PAD_TRIGGER_QTE * 255 / 100);
     for (const PadButton& b : kPadButtons) {
-        const bool analog = b.w3c == 6 || b.w3c == 7;   // the triggers report a travel, not a press
-        const u16 v = analog ? trigger(b.w3c == 6 ? r.lt : r.rt) : (((r.buttons >> b.w3c) & 1u) ? 255 : 0);
-        if (v > (analog ? on_at : 0)) {
+        const bool analog = b.w3c == 6 || b.w3c == 7;   // L2 / R2 triggers
+        if (analog && drive) {
+            // While driving, L2/R2 act as analog brake/throttle (Cross/Square below) and do not also fire D2_L2/D2_R2
+            // (which are Shift Down/Up in F1CE Config A).
+            continue;
+        }
+        const bool dig = ((r.buttons >> b.w3c) & 1u) != 0;
+        const u16 av = analog ? trigger(b.w3c == 6 ? r.lt : r.rt) : 0;
+        const u16 v = analog ? std::max<u16>(av, dig ? 255 : 0) : (dig ? 255 : 0);
+        if (analog ? (dig || av > qte_at) : dig) {
             (b.word == 1 ? p.digital1 : p.digital2) |= b.bit;
             if (b.word == 1 && (b.bit & 0xF0u)) p.gp_dpad |= (u8)b.bit;   // hle_mfd.cpp: the pad's d-pad picks tyres
         }
@@ -245,8 +260,8 @@ EM_JS(void, web_listen_keys, (void* keys, void* kbRing), {
                      Numpad8: 28, Numpad5: 29, Numpad4: 30, Numpad6: 31, Numpad0: 32, Numpad1: 33 };
     // chase-cam keys: held state for pad_state, and they still reach cellKb (not pad keys, so menus can type them)
     const camMap = { KeyI: 23, KeyJ: 24, KeyK: 25, KeyL: 26, KeyB: 27 };
-    // non-repeat function keys -> press counters at keys + 40.. (FKey in host_web.cpp)
-    const fnMap = { F3: 40, F5: 41, F6: 43, F7: 44 };
+    // Single-key shortcuts and legacy function-key aliases -> press counters at keys + 40..
+    const fnMap = { KeyV: 40, KeyT: 41, KeyY: 42, KeyG: 43, KeyH: 44, F3: 40, F5: 41, F6: 43, F7: 44 };
     // KeyboardEvent.code -> USB HID Usage Page 0x07 scancode (CELL_KB_CODETYPE_RAW)
     const hidMap = {
         KeyA: 0x04, KeyB: 0x05, KeyC: 0x06, KeyD: 0x07, KeyE: 0x08, KeyF: 0x09, KeyG: 0x0A, KeyH: 0x0B,
@@ -308,21 +323,21 @@ EM_JS(void, web_listen_keys, (void* keys, void* kbRing), {
     };
     window.addEventListener('keydown', e => {
         if (window.fceLobbyOpen || (document.activeElement && document.activeElement.tagName === 'INPUT')) return;
-        if (e.code === 'F2' && !e.repeat) {
+        if ((e.code === 'Backquote' || e.code === 'F2') && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
             setTyping(Atomics.load(kbI, 2) === 0);
-            e.preventDefault();
-            return;
-        }
-        const fn = fnMap[e.code];
-        if (fn !== undefined) {
-            if (!e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey)
-                Atomics.add(HEAPU8, keys + (e.code === 'F5' && e.shiftKey ? 42 : fn), 1);
             e.preventDefault();
             return;
         }
         const typing = Atomics.load(kbI, 2) !== 0;
         if (typing) {
             if (pushHid(e)) e.preventDefault();
+            return;
+        }
+        const fn = fnMap[e.code];
+        if (fn !== undefined && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            if (!e.repeat)
+                Atomics.add(HEAPU8, keys + (e.code === 'F5' && e.shiftKey ? 42 : fn), 1);
+            e.preventDefault();
             return;
         }
         if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -378,17 +393,39 @@ EM_JS(void, web_listen_pads, (void* raw, void* rumble), {
             act.playEffect('dual-rumble', { startDelay: 0, duration: 1, strongMagnitude: 0, weakMagnitude: 0 }).catch(rumbleErr);
         }
     };
-    let lastAt = 0, lastId = null;
+    let lastAt = 0, lastId = null, pro2LtSeen = false, pro2RtSeen = false;
     const write = (gp, live) => {
-        let lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0, b = 0;
+        let lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0, b = 0, flags = 0;
         if (gp) {
             const ax = gp.axes || [], bt = gp.buttons || [];
-            lx = ax[0] || 0; ly = ax[1] || 0; rx = ax[2] || 0; ry = ax[3] || 0;
-            // a pad with a standard mapping reports the triggers as buttons 6 / 7 with a travel; some report axes 4 / 5
-            lt = (bt[6] && bt[6].value) || ax[4] || 0;
-            rt = (bt[7] && bt[7].value) || ax[5] || 0;
-            for (let i = 0; i < bt.length && i < 32; i++)
-                if (bt[i] && (bt[i].pressed || (bt[i].value || 0) > 0.5)) b |= 1 << i;
+            const isPro2 = /(?:2dc8.*6006|8bitdo.*pro 2)/i.test(gp.id);
+            flags = 1 | (isPro2 ? 2 : 0);
+            const pro2Direct = gp.mapping !== 'standard' && isPro2 && ax.length >= 10;
+            if (pro2Direct) {
+                // Pro 2 DirectInput (macOS Chrome/WebKit): analog L2/R2 rest at -1 after first pull, but Chrome leaves
+                // untouched axes at 0.0 on connect. Guard each trigger until its axis moves away from 0 so boot never
+                // starts with L2/R2 stuck at 50%. Axis 9 is an eight-way hat (3.286 or 0.0 at rest).
+                lx = ax[0] || 0; ly = ax[1] || 0; rx = ax[2] || 0; ry = ax[5] || 0;
+                if (Number.isFinite(ax[4]) && Math.abs(ax[4]) > 0.01) pro2LtSeen = true;
+                if (Number.isFinite(ax[3]) && Math.abs(ax[3]) > 0.01) pro2RtSeen = true;
+                lt = pro2LtSeen ? Math.max(0, Math.min(1, ((ax[4] ?? -1) + 1) / 2)) : 0;
+                rt = pro2RtSeen ? Math.max(0, Math.min(1, ((ax[3] ?? -1) + 1) / 2)) : 0;
+                const map = [1, 0, 4, 3, 6, 7, 8, 9, 10, 11, 13, 14];
+                for (let i = 0; i < map.length; i++)
+                    if (bt[map[i]] && (bt[map[i]].pressed || bt[map[i]].value > 0.5)) b |= 1 << i;
+                const hat = ax[9];
+                if (Number.isFinite(hat) && Math.abs(hat) > 0.07 && hat >= -1.05 && hat <= 1.05) {
+                    const dirs = [[12], [12,15], [15], [13,15], [13], [13,14], [14], [12,14]];
+                    for (const dir of dirs[Math.max(0, Math.min(7, Math.round((hat + 1) * 3.5)))]) b |= 1 << dir;
+                }
+            } else {
+                lx = ax[0] || 0; ly = ax[1] || 0; rx = ax[2] || 0; ry = ax[3] || 0;
+                // Standard pads report analog triggers as buttons 6 / 7; some other pads expose axes 4 / 5.
+                lt = (bt[6] && bt[6].value) || ax[4] || 0;
+                rt = (bt[7] && bt[7].value) || ax[5] || 0;
+                for (let i = 0; i < bt.length && i < 32; i++)
+                    if (bt[i] && (bt[i].pressed || (bt[i].value || 0) > 0.5)) b |= 1 << i;
+            }
         }
         // on-screen touch pads (index.html) publish globalThis.fceTouch = {lx, lt, rt, b} in the same units; it only adds to a pad
         const t = globalThis.fceTouch;
@@ -401,6 +438,7 @@ EM_JS(void, web_listen_pads, (void* raw, void* rumble), {
         Atomics.add(I, 0, 1);   // odd: writing
         F[2] = lx; F[3] = ly; F[4] = rx; F[5] = ry; F[6] = lt; F[7] = rt;
         I[8] = b | 0;
+        I[9] = flags | 0;
         I[1] = (I[1] + 1) | 0;
         Atomics.add(I, 0, 1);   // even: whole
     };
@@ -419,9 +457,13 @@ EM_JS(void, web_listen_pads, (void* raw, void* rumble), {
         rumbleTick(gp);
         if (gp && gp.id !== lastId) {
             lastId = gp.id;
+            pro2LtSeen = false;
+            pro2RtSeen = false;
             console.log('[pad] ' + gp.id + ' mapping=' + gp.mapping + ' axes=' + gp.axes.length + ' buttons=' + gp.buttons.length);
         } else if (!gp && lastId) {
             lastId = null;
+            pro2LtSeen = false;
+            pro2RtSeen = false;
             console.log('[pad] no gamepad connected');
         }
     };
@@ -924,6 +966,7 @@ static PadState pad_state_first() {
     // stick, ramped), Esc pause; elsewhere WASD and the arrows move, Enter accept, Delete/Backspace/Esc back (no Space)
     auto k = [](int i) { return g_keys[i].load(std::memory_order_relaxed) != 0; };
     const bool drive = player_driving();
+    const bool can_pause = drive || player_in_pit_lane();
     static bool was_driving = false;   // tools/qa.mjs: race start / end from the console
     if (drive != was_driving) {
         was_driving = drive;
@@ -940,7 +983,7 @@ static PadState pad_state_first() {
     static double last_ms = emscripten_get_now();
     const double t_ms = emscripten_get_now();
     const float dt = (float)std::min(t_ms - last_ms, 100.0); last_ms = t_ms;
-    // F3 / F5 / Shift+F5 / F6 / F7 from the page (non-repeat counters), into the overlay and hle_mfd.cpp's MFD queue
+    // FPS, pit tyre, traction control and ABS shortcuts (non-repeat counters).
     auto take = [](int i) { return (int)g_keys[i].exchange(0, std::memory_order_relaxed); };
     if (take(F_FPS) & 1) overlay::toggle_fps();
     for (int n = take(F_TYRE_NEXT); n > 0; n--) mfd_key_tyre(1);
@@ -952,13 +995,13 @@ static PadState pad_state_first() {
     const bool left = !drive && (k(K_LEFT) || k(K_A)), right = !drive && (k(K_RIGHT) || k(K_D));
     press(up, 1, D1_UP, 2); press(down, 1, D1_DOWN, 3); press(left, 1, D1_LEFT, 1); press(right, 1, D1_RIGHT, 0);
     p.kb_dpad = (up ? D1_UP : 0) | (down ? D1_DOWN : 0) | (left ? D1_LEFT : 0) | (right ? D1_RIGHT : 0);
-    press((!drive && k(K_ENTER)) || k(K_Z) || (drive && k(K_W)), 2, D2_CROSS, P_CROSS);
-    press((!drive && k(K_ESC)) || k(K_X) || k(K_BACK), 2, D2_CIRCLE, 5);
+    press((!drive && (k(K_ENTER) || k(K_SPACE))) || k(K_Z) || (drive && k(K_W)), 2, D2_CROSS, P_CROSS);
+    press((!can_pause && k(K_ESC)) || k(K_X) || k(K_BACK), 2, D2_CIRCLE, 5);
     press(k(K_F) || (drive && k(K_S)), 2, D2_SQUARE, P_SQUARE);
     press(k(K_C), 2, D2_TRIANGLE, 4);
     press(k(K_Q), 2, D2_L1, 8); press(k(K_E), 2, D2_R1, 9);
     press(k(K_CTRL) || k(K_1), 2, D2_L2, 10); press(k(K_SHIFT) || k(K_2), 2, D2_R2, 11);
-    press(k(K_ENTER) || (drive && k(K_ESC)), 1, D1_START, -1); press(k(K_TAB), 1, D1_SELECT, -1);
+    press(k(K_ENTER) || (can_pause && k(K_ESC)), 1, D1_START, -1); press(k(K_TAB), 1, D1_SELECT, -1);
     auto env_ms = [](const char* name, float def) {
         const char* e = getenv(name);
         return e && *e ? std::max(0.0f, (float)atof(e)) : def;
@@ -1016,9 +1059,19 @@ static PadState pad_state_first() {
             if (e.idx >= 0) p.pressure[e.idx] = 255;
         }
     online_auto_pad(p.digital1, p.digital2, p.pressure);
+    const bool kb_active = (p.digital1 != 0 || p.digital2 != 0);
+    if (kb_active) g_input_kind.store(0, std::memory_order_relaxed);
     // the pad on top of the keys: the page's Gamepad API frame, or F1CE_PAD_TEST's synthetic frame (same record, same map)
     RawPad raw;
     if (pad_test_read(now, raw) || raw_pad_read(raw)) {
+        const bool pad_active = raw.buttons != 0 || std::fabs(raw.lx) > 0.12f || std::fabs(raw.ly) > 0.12f ||
+                                std::fabs(raw.rx) > 0.12f || std::fabs(raw.ry) > 0.12f || raw.lt > 0.08f || raw.rt > 0.08f;
+        if (raw.flags & 1u) {
+            const int kind = (raw.flags & 2u) ? 2 : 1;
+            if (pad_active || !kb_active) g_input_kind.store(kind, std::memory_order_relaxed);
+        } else if (g_input_kind.load(std::memory_order_relaxed) != 0) {
+            g_input_kind.store(0, std::memory_order_relaxed);
+        }
         pad_apply(raw, p, drive);
         pad_log(raw, p);
     }
@@ -1150,6 +1203,7 @@ void dump_frame(const u32*, u32, u32) {}
 namespace {
 struct Glyph { char c; u8 col[5]; };   // 5x7, column-major, bit 0 = top row
 constexpr Glyph kFont[] = {
+    {' ', {0x00, 0x00, 0x00, 0x00, 0x00}},
     {'0', {0x3E, 0x51, 0x49, 0x45, 0x3E}}, {'1', {0x00, 0x42, 0x7F, 0x40, 0x00}}, {'2', {0x42, 0x61, 0x51, 0x49, 0x46}},
     {'3', {0x21, 0x41, 0x45, 0x4B, 0x31}}, {'4', {0x18, 0x14, 0x12, 0x7F, 0x10}}, {'5', {0x27, 0x45, 0x45, 0x45, 0x39}},
     {'6', {0x3C, 0x4A, 0x49, 0x49, 0x30}}, {'7', {0x01, 0x71, 0x09, 0x05, 0x03}}, {'8', {0x36, 0x49, 0x49, 0x49, 0x36}},
@@ -1180,7 +1234,7 @@ constexpr u32 rgba(u32 r, u32 g, u32 b, u32 a = 255) {   // premultiplied, bytes
 constexpr u32 C_PANEL = rgba(12, 14, 19, 215), C_ACCENT = rgba(0xE1, 0x06, 0x00), C_WHITE = rgba(245, 246, 248),
               C_DIM = rgba(150, 156, 168), C_SOFT = rgba(0xE8, 0x2A, 0x2A), C_INTER = rgba(0x2E, 0xC4, 0x4B),
               C_WET = rgba(0x2D, 0x8C, 0xF0), C_SILVER = rgba(180, 186, 196), C_GREEN = rgba(0x3B, 0xD6, 0x5C),
-              C_YELLOW = rgba(0xF5, 0xC8, 0x1E), C_ORANGE = rgba(0xF5, 0x83, 0x1E);
+              C_YELLOW = rgba(0xF5, 0xC8, 0x1E), C_ORANGE = rgba(0xF5, 0x83, 0x1E), C_PINK = rgba(0xF0, 0x62, 0xB8);
 u32 compound_color(int code) {
     switch (code) { case 1: return C_WHITE; case 2: return C_SOFT; case 3: return C_INTER; case 4: return C_WET; }
     return C_SILVER;   // AUTO
@@ -1216,9 +1270,26 @@ struct Canvas {
         for (int j = y0; j < y1; j++) std::fill(px.begin() + (size_t)j * w + x0, px.begin() + (size_t)j * w + x1, c);
     }
     void panel(int x, int y, int rw, int rh, u32 c) { fill(x, y, rw, rh, c); drawn.push_back({x, y, rw, rh}); }
-    static int text_w(const std::string& t, int sc) { return t.empty() ? 0 : (int)t.size() * 6 * sc - sc; }
+    static std::string normalize_ascii(const std::string& t) {
+        std::string out;
+        out.reserve(t.size());
+        for (size_t i = 0; i < t.size(); i++) {
+            const u8 c = (u8)t[i];
+            if (c == 0xE2 && i + 2 < t.size() && (u8)t[i + 1] == 0x80 && ((u8)t[i + 2] == 0x94 || (u8)t[i + 2] == 0x93)) {
+                out.push_back('-');
+                i += 2;
+            } else if (c < 0x80) {
+                out.push_back((char)c);
+            }
+        }
+        return out;
+    }
+    static int text_w(const std::string& t, int sc) {
+        const std::string a = normalize_ascii(t);
+        return a.empty() ? 0 : (int)a.size() * 6 * sc - sc;
+    }
     void text(int x, int y, const std::string& t, int sc, u32 c) {
-        for (char ch : t) {
+        for (char ch : normalize_ascii(t)) {
             const u8* g = glyph(ch);
             for (int cx = 0; cx < 5; cx++)
                 for (int cy = 0; cy < 7; cy++)
@@ -1254,7 +1325,9 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
     const bool card = mfd.visible && now < mfd.popup_until_us;
     const bool badge = mfd.visible && !card && mfd.tyre_code != 0;
     const bool aid = mfd.visible && !mfd.aid_tag.empty() && now < mfd.aid_until_us;
-    if (!fps_on && !card && !badge && !aid && !pen.active && note.empty()) return false;
+    const bool pit_guide = player_in_pit_guide();
+    const int input_kind = pit_guide ? g_input_kind.load(std::memory_order_relaxed) : 0;
+    if (!fps_on && !card && !badge && !aid && !pen.active && note.empty() && !pit_guide) return false;
 
     Canvas& cv = g_canvas;
     std::string sig = std::to_string(win_w) + 'x' + std::to_string(win_h) + '|';
@@ -1263,7 +1336,8 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
     if (badge) sig += "B" + std::to_string(mfd.tyre_code) + mfd.tyre_label + '|';
     if (aid) sig += "A" + mfd.aid_tag + '/' + mfd.aid_val + (mfd.aid_green ? "g|" : "w|");
     if (pen.active) sig += "P" + std::to_string((int)pen.severity) + pen.title + '/' + pen.subtitle + '|';
-    if (!note.empty()) sig += "N" + note;
+    if (!note.empty()) sig += "N" + note + '|';
+    if (pit_guide) sig += "G" + std::to_string(input_kind);
     if (sig != cv.sig || cv.w != win_w || cv.h != win_h) {
         if (cv.w != win_w || cv.h != win_h) {
             cv.w = win_w; cv.h = win_h;
@@ -1329,6 +1403,58 @@ bool frame(u32 win_w, u32 win_h, Image* out) {
             const int w = Canvas::text_w(note, u) + 4 * pad, x = ((int)win_w - w) / 2;
             cv.panel(x, top, w, lh + 2 * pad, C_PANEL);
             cv.text(x + 2 * pad, top + pad, note, u, C_WHITE);
+            top += lh + 2 * pad + 2 * u;
+        }
+        if (pit_guide) {   // auto pit-crew button translation card (top-centre, clears mechanics below)
+            struct Seg { const char* s; u32 col; };
+            const char* head = input_kind == 2 ? "PIT CREW (8BITDO PRO 2 - PRESS AT 0.0)"
+                             : input_kind == 1 ? "PIT CREW (GAMEPAD - PRESS AT 0.0)"
+                                               : "PIT CREW (KEYBOARD - PRESS AT 0.0)";
+            const char* foot = input_kind == 0 ? "L1=Q   R1=E   L2=1   R2=2"
+                                               : "L1/R1=BUMPERS   L2/R2=TRIGGERS";
+            const Seg row1_pro2[] = {{"X(BLUE)=B(BOT)", C_WET}, {"   ", C_DIM}, {"O(RED)=A(RGT)", C_SOFT}};
+            const Seg row2_pro2[] = {{"SQ(PNK)=Y(LFT)", C_PINK}, {"   ", C_DIM}, {"TRI(GRN)=X(TOP)", C_GREEN}};
+            const Seg row1_pad[]  = {{"X=BOT", C_WET}, {"  ", C_DIM}, {"O=RGT", C_SOFT}, {"  ", C_DIM}, {"SQ=LFT", C_PINK}, {"  ", C_DIM}, {"TRI=TOP", C_GREEN}};
+            const Seg row1_kb[]   = {{"X=SPACE", C_WET}, {"  ", C_DIM}, {"O=X", C_SOFT}, {"  ", C_DIM}, {"SQ=F", C_PINK}, {"  ", C_DIM}, {"TRI=C", C_GREEN}};
+            auto row_w = [&](const Seg* segs, size_t n) {
+                std::string all;
+                for (size_t i = 0; i < n; i++) all += segs[i].s;
+                return Canvas::text_w(all, u);
+            };
+            auto draw_row = [&](int cx, int ry, const Seg* segs, size_t n) {
+                int x = cx - row_w(segs, n) / 2;
+                for (size_t i = 0; i < n; i++) {
+                    const std::string s = segs[i].s;
+                    cv.text(x, ry, s, u, segs[i].col);
+                    x += (int)s.size() * 6 * u;
+                }
+            };
+            const bool two_face_rows = (input_kind == 2);
+            int max_w = std::max(Canvas::text_w(head, u), Canvas::text_w(foot, u));
+            if (two_face_rows) {
+                max_w = std::max({max_w, row_w(row1_pro2, 3), row_w(row2_pro2, 3)});
+            } else if (input_kind == 1) {
+                max_w = std::max(max_w, row_w(row1_pad, 7));
+            } else {
+                max_w = std::max(max_w, row_w(row1_kb, 7));
+            }
+            const int rows = two_face_rows ? 4 : 3;
+            const int w = max_w + 4 * pad;
+            const int h = u + pad + rows * lh + (rows - 1) * (pad / 2 + 1) + pad;
+            const int x = ((int)win_w - w) / 2, cx = x + w / 2;
+            cv.panel(x, top, w, h, C_PANEL);
+            cv.fill(x, top, w, u, C_ACCENT);
+            int ry = top + u + pad;
+            cv.text(cx - Canvas::text_w(head, u) / 2, ry, head, u, C_DIM); ry += lh + pad / 2 + 1;
+            if (two_face_rows) {
+                draw_row(cx, ry, row1_pro2, 3); ry += lh + pad / 2 + 1;
+                draw_row(cx, ry, row2_pro2, 3); ry += lh + pad / 2 + 1;
+            } else if (input_kind == 1) {
+                draw_row(cx, ry, row1_pad, 7); ry += lh + pad / 2 + 1;
+            } else {
+                draw_row(cx, ry, row1_kb, 7); ry += lh + pad / 2 + 1;
+            }
+            cv.text(cx - Canvas::text_w(foot, u) / 2, ry, foot, u, C_WHITE);
         }
         cv.serial++;
     }

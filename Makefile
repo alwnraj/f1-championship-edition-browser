@@ -20,19 +20,19 @@ bootstrap: ## Decrypt EBOOT.BIN/ONLINE.BIN from game/ disc into src/input/ and g
 	disc or sys.exit("bootstrap: unpack PS3_GAME into game/PS3_GAME first"); \
 	out=pathlib.Path("src/input"); out.mkdir(parents=True,exist_ok=True); \
 	bin_out=pathlib.Path("$(BUILD_DIR)/dump_elf"); bin_out.parent.mkdir(parents=True,exist_ok=True); \
-	subprocess.run(["c++","-std=c++20","-O2","-Isrc/runtime","tools/dump_elf.cpp","src/runtime/self_decrypt.cpp","-lz","-o",str(bin_out)],check=True); \
-	subprocess.run([str(bin_out),str(disc/"USRDIR/EBOOT.BIN"),str(out/"EBOOT.elf")],check=True); \
-	subprocess.run([str(bin_out),str(disc/"USRDIR/ONLINE.BIN"),str(out/"ONLINE.elf")],check=True); \
+	subprocess.run(["c++","-std=c++20","-O2","-Isrc","tools/dump_elf.cpp","src/runtime/self_decrypt.cpp","-lz","-o",str(bin_out)],check=True); \
+	subprocess.run([str(bin_out),str(disc),"EBOOT",str(out/"EBOOT.elf")],check=True); \
+	subprocess.run([str(bin_out),str(disc),"ONLINE",str(out/"ONLINE.elf")],check=True); \
 	subprocess.run([sys.executable,"src/tools/recomp.py"],check=True); \
 	subprocess.run([sys.executable,"src/tools/recomp.py","online"],check=True); \
 	subprocess.run([sys.executable,"src/tools/spu_native_fn.py"],check=True)'
 
 configure: ## Configure Emscripten WebAssembly build in $(BUILD_DIR)
-	emcmake cmake -S src -B $(BUILD_DIR) -G Ninja -DF1CE_HOST=WEB -DCMAKE_BUILD_TYPE=Release
+	emcmake cmake -S src -B $(BUILD_DIR) -G 'Unix Makefiles' -DF1CE_HOST=WEB -DCMAKE_BUILD_TYPE=Release
 
 build: ## Build f1ce, f1ce_online, and stage $(SITE_DIR) automatically
-	@if [ ! -f "$(BUILD_DIR)/build.ninja" ]; then $(MAKE) configure; fi
-	ninja -C $(BUILD_DIR)
+	@if [ ! -f "$(BUILD_DIR)/CMakeCache.txt" ]; then $(MAKE) configure; fi
+	cmake --build $(BUILD_DIR) --parallel 2
 
 brc: ## Stage brotli grid chunks of the compressible disc files under $(SITE_DIR)/brc + the manifest's "brc" list (deploy does it too)
 	python3 tools/stage_brc.py $(SITE_DIR)
@@ -123,4 +123,4 @@ rsi: ## Audit repo against RE-RSI mechanical rules
 	re-rsi audit .
 
 clean-build: ## Clean Ninja build outputs safely (preserves CMake config and disc)
-	@if [ -f "$(BUILD_DIR)/build.ninja" ]; then ninja -C $(BUILD_DIR) -t clean; fi
+	@if [ -f "$(BUILD_DIR)/CMakeCache.txt" ]; then cmake --build $(BUILD_DIR) --target clean; fi

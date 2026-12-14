@@ -1,6 +1,7 @@
 # User-supplied PS3 disc copy (never committed)
 dl/
 game/
+emsdk/
 # Upstream reference checkout (read-only, not vendored)
 up/
 # Derived from the disc

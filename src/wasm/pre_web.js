@@ -8,8 +8,8 @@ Module['preRun'] = (Module['preRun'] || []).concat([() => {
   }
   if (typeof location === 'object')
     for (const [k, v] of new URLSearchParams(location.search)) if (k.startsWith('F1CE_')) ENV[k] = v;
-  // 1080p with native PS3 4x MSAA and motion blur by default (matches index.html cfg.scale)
-  if (typeof location === 'object' && !('F1CE_SCALE' in ENV)) ENV['F1CE_SCALE'] = '1920x1080';
+  // Match the Lite preset when launched without the normal page configuration.
+  if (typeof location === 'object' && !('F1CE_SCALE' in ENV)) ENV['F1CE_SCALE'] = '576p';
   if (typeof location === 'object' && !('F1CE_STEER_RESPONSE' in ENV)) ENV['F1CE_STEER_RESPONSE'] = '1';
   if (typeof location === 'object' && !('F1CE_KERBS' in ENV)) ENV['F1CE_KERBS'] = '2';
   if (typeof location === 'object' && !('F1CE_ANISO' in ENV)) ENV['F1CE_ANISO'] = '16';

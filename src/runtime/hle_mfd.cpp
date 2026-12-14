@@ -22,6 +22,10 @@
 #include <string>
 #include <vector>
 
+#ifdef F1CE_HOST_WEB
+#include <emscripten/emscripten.h>
+#endif
+
 #include "host.h"
 #include "kernel.h"
 #include "overlay.h"
@@ -182,6 +186,11 @@ std::atomic<int> g_kb_abs_toggle{0};
 std::atomic<u64> g_ctl_last_us{0};
 std::atomic<bool> g_ctl_driving{false};
 std::atomic<bool> g_driven_in_session{false};
+std::atomic<bool> g_auto_pits_requested{false};
+std::atomic<bool> g_auto_pits{false};
+std::atomic<bool> g_in_pit_lane{false};
+std::atomic<bool> g_in_pit_guide{false};
+std::atomic<u64> g_pit_lane_tick_us{0};
 
 void push_tyre_overlay(const std::string& note, u64 popup_ms) {
     g_mfd.ov.visible = true;
@@ -209,6 +218,9 @@ void reset_mfd_session(u32 tl, u32 car) {
     g_mfd.next_tyre = NextTyre::Auto;
     g_mfd.ov = {};
     g_driven_in_session.store(false);
+    g_in_pit_lane.store(false);
+    g_in_pit_guide.store(false);
+    g_pit_lane_tick_us.store(0);
     g_kb_tyre_delta.store(0);
     g_kb_tc_step.store(0);
     g_kb_abs_toggle.store(0);
@@ -225,9 +237,12 @@ void set_next_tyre(NextTyre target, bool toggle_to_auto) {
     char note[64];
     if (g_mfd.next_tyre == NextTyre::Auto) {
         snprintf(note, sizeof(note), "AUTO (weather selection)");
-    } else {
+    } else if (toggle_to_auto) {
         snprintf(note, sizeof(note), "Next pit: %s (%s again = AUTO)",
                  tyre_label(g_mfd.next_tyre), tyre_dir_hint(g_mfd.next_tyre));
+    } else {
+        snprintf(note, sizeof(note), "Next pit: %s (T/Y cycle)",
+                 tyre_label(g_mfd.next_tyre));
     }
     push_tyre_overlay(note, 4000);
 }
@@ -297,6 +312,80 @@ void mfd_controller_tick(bool driving) {
 // update stops while paused, so a tick older than 250 ms counts as not driving
 bool player_driving() { return g_ctl_driving.load() && time_usec() - g_ctl_last_us.load() < 250000; }
 
+#ifdef F1CE_HOST_WEB
+extern "C" EMSCRIPTEN_KEEPALIVE void f1ce_set_auto_pits(int enabled) {
+    g_auto_pits_requested.store(enabled != 0);
+}
+#endif
+
+// Keep the normal pit-lane AI handover and camera. Only skip the driver's
+// transition to state 0x24 (sub_005F8A18 and sub_005F833C on its vtable).
+bool pit_crew_state_hook(PPUContext& c) {
+    return c.r[4] == 0x24 && (c.lr == 0x5EA7EC || c.lr == 0x6034C0) && g_auto_pits.load();
+}
+
+// The crew HUD draws independently of driver state. Skip only the prompts
+// in sub_0033E4A8, leaving its separate pit timer (0x33E2A4) visible.
+bool pit_prompt_draw_hook(PPUContext&) {
+    return g_auto_pits.load();
+}
+
+// At 0x1516E0 the native service wait is f0 seconds, scaled by f12
+// ticks per second. Shorten only the human stop, keeping the real clock.
+void auto_pit_time_probe(PPUContext& c) {
+    if (g_auto_pits.load() && (ld32((u32)c.r[3] + 0x64) & 2u) && c.f[0].d > 3.0)
+        c.f[0].d = 3.0;
+}
+
+// The three calls to 0xC09DC return the lane limit in f1. Only change
+// the pit driver's local copy, leaving the circuit limit and AI cars alone.
+constexpr float kPitCruise = 35.0f;
+void pit_speed_probe(PPUContext& c) {
+    if (!g_auto_pits.load()) return;
+    const u32 car = ld32((u32)c.r[31] + 12);
+    if ((ld32(car + 100) & 2u) && (ld32(car + 104) >> 28) == 1)
+        c.f[1].d = kPitCruise;
+}
+
+// 0x11C698 integrates position as v2 + v16 * dt. Scale this temporary
+// velocity only in lane transit, leaving box service and the race clock alone.
+void pit_motion_probe(PPUContext& c) {
+    if (!g_auto_pits.load() || !g_in_pit_lane.load()) return;
+    const u32 car = g_mfd.human_car;
+    if (!car || ld32(car + 28) != (u32)c.r[31] ||
+        (ld32(car + 104) & 0xff800000u) != 0x11000000u) return;
+    // The pit driver needs normal braking distance for final box alignment.
+    if ((ld32(car + 144) >> 30) != 1) return;
+    // +436 holds the driver's target speed. Leave the exit bend at
+    // normal pace when the driver drops below the straight-line target.
+    const float target = ldf(car + 436);
+    const bool approaching = (ld32(car + 144) & 0x10000000u) == 0;
+    if (!approaching && target < kPitCruise) return;
+    const float factor = approaching ? 3.5f : 6.0f;
+    for (float& v : c.v[16].f) v *= factor;
+}
+
+// At each AND, r11 holds just the human bit. Select timed service, enable
+// the mount/refuel inside 0x121870 and take the repair/release branch.
+// Leave the car flags and the shared word at 0x100DB368 untouched.
+void auto_pit_probe(PPUContext& c) {
+    if (g_auto_pits.load()) c.r[11] = 0;
+}
+
+// the human's car is under active pit-lane / pit-box AI control (unpaused), so Escape still pauses the race
+bool player_in_pit_lane() {
+    if (!g_in_pit_lane.load()) return false;
+    const u64 t = g_pit_lane_tick_us.load();
+    return t != 0 && time_usec() - t < 150000;
+}
+
+// the human's car is entering or stopped in the pit box (unpaused), for the pit-crew button guide overlay
+bool player_in_pit_guide() {
+    if (!g_in_pit_guide.load()) return false;
+    const u64 t = g_pit_lane_tick_us.load();
+    return t != 0 && time_usec() - t < 150000;
+}
+
 // The player's car speed in m/s, the same value hle_rumble.cpp and car_log.cpp read (controller +0x160 -> +0x24, then
 // +0x3C0); -1 when there is no car. host_web.cpp's pad log prints it: an input test's speed read-out.
 float player_speed() {
@@ -349,7 +438,7 @@ static void qa_race_end() {
 void mfd_pad_filter(host::PadState& s) {
     qa_race_end();
     const MfdMode mode = mfd_mode();
-    if (mode == MfdMode::off) return;
+    if (g_online_image) return;
 
     const u64 now = time_usec();
     if (s.digital1 & 0x08u) g_mfd.pause_guard_until_us = now + 300000ull;
@@ -359,6 +448,17 @@ void mfd_pad_filter(host::PadState& s) {
     const u32 player_ctrl = tl ? find_player_ctrl() : 0;
     const u32 car = player_ctrl ? ld32(player_ctrl + 544) : 0;
     const u32 phys = (car && !(car & 3) && mem::readable(car + 28, 4)) ? ld32(car + 28) : 0;
+
+    const u32 c104 = phys && mem::readable(car + 0x68, 4) ? ld32(car + 0x68) : 0;
+    // car+0x68 top nibble (bits 28-31): 0=garage/retired, 1=pit lane/box (bits 23-25 0x03800000: 0x01000000 lane,
+    // 0x02000000 box service, 0x03800000 box release), 2=pit entry line, 3=pit-entry corridor (driving),
+    // 4=pit-exit road (driving), 5=pit-exit merge, 6=racing on track, 7=grid.
+    const u32 pit_state = (c104 >> 28) & 0xFu;
+    const bool in_pit_box = (pit_state == 1) && ((c104 & 0x03800000u) >= 0x02000000u);
+    const bool in_pit_lane = (pit_state == 1) || (pit_state == 2);
+    // Latch the setting through service, even if the player changes it while paused.
+    if (!in_pit_lane) g_auto_pits.store(g_auto_pits_requested.load());
+    if (mode == MfdMode::off) return;
 
     if (!tl || !car || !phys || tl != g_mfd.track_logic || car != g_mfd.human_car) {
         if (g_mfd.track_logic || g_mfd.human_car || g_mfd.next_tyre != NextTyre::Auto)
@@ -379,17 +479,31 @@ void mfd_pad_filter(host::PadState& s) {
         if (tick > 0) g_mfd.last_tick_us = now;
     }
 
-    const u32 c104 = mem::readable(car + 0x68, 4) ? ld32(car + 0x68) : 0;
     const u32 f0 = mem::readable(car + 0xF0, 4) ? ld32(car + 0xF0) : 0;
-    const u32 pit_state = (c104 >> 28) & 0xFu;   // 0=track, 1=pit entry, 2=pit lane, 3/4=box, 5=pit exit
     const bool finished_or_dnf = ((c104 & 0x0C000000u) != 0) || ((f0 & 0x8000u) != 0);
     const bool ticking = (g_mfd.last_tick_us != 0) && (now - g_mfd.last_tick_us < 75000ull);
     const u64 ctl_us = g_ctl_last_us.load();
     const bool ctl_recent = (ctl_us != 0) && (now - ctl_us < 75000ull);
+    const bool replay = is_replaying();
+
+    const bool pit_pauseable = g_driven_in_session.load() && ticking && !finished_or_dnf && !replay &&
+                               (in_pit_lane || pit_state == 5);
+    const bool pit_guide = !g_auto_pits.load() && g_driven_in_session.load() && ticking && !finished_or_dnf && !replay && in_pit_lane;
+    g_in_pit_lane.store(pit_pauseable);
+    g_in_pit_guide.store(pit_guide);
+    if (pit_pauseable) g_pit_lane_tick_us.store(g_mfd.last_tick_us);
+
+    if (finished_or_dnf || replay || (g_driven_in_session.load() && pit_state == 0)) {
+        if (g_mfd.ov.visible) {
+            g_mfd.ov = {};
+            overlay::set_mfd_state({});
+        }
+    }
+
     const bool player_has_car = g_ctl_driving.load() ||
-                                (g_driven_in_session.load() && (pit_state == 1 || pit_state == 2));
-    const bool active_driving = ctl_recent && player_has_car && ticking && !finished_or_dnf && !is_replaying() &&
-                                (pit_state != 3 && pit_state != 4) &&
+                                (g_driven_in_session.load() && in_pit_lane && !in_pit_box);
+    const bool active_driving = ctl_recent && player_has_car && ticking && !finished_or_dnf && !replay &&
+                                !in_pit_box &&
                                 (now >= g_mfd.pause_guard_until_us) &&
                                 !overlay::input_captured();
 
