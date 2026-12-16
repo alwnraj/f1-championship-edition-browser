@@ -1177,10 +1177,20 @@ bool geom_op0_stall(SPUThread& s, u32 line, u32 n) {
         if (logged++ < 30) {
             const u32 b = line & ~127u;
             const u32 idx = s.ls32(0x1350) & 0xFFFF;
-            LOG_W("geom op0: %s waits for other SPUs for %.1f s at %05x (line %08x idx=%u w0=%08x w4=%u w12=%u recs=%u:%02x,%u:%02x,%u:%02x,%u:%02x,%u:%02x,%u:%02x; %u rescued jobs and %u other workload runs meanwhile)",
+            // Capture the base and first 24 completion bits together, including
+            // the following bytes when the first eight jobs are all done.
+            u32 base[6], mask[6];
+            {
+                std::lock_guard lk(atomic_lock(b + 128));
+                for (u32 i = 0; i < 6; ++i) {
+                    base[i] = ld32(b + 128 + 16 * i);
+                    mask[i] = ld32(b + 132 + 16 * i) >> 8;
+                }
+            }
+            LOG_W("geom op0: %s waits for other SPUs for %.1f s at %05x (line %08x idx=%u w0=%08x w4=%u w12=%u recs=%u:%06x,%u:%06x,%u:%06x,%u:%06x,%u:%06x,%u:%06x; %u rescued jobs and %u other workload runs meanwhile)",
                   s.name.c_str(), (now - st.t0) / 1e6, s.pc, line, idx, ld32(b), ld32(b + 16), ld32(b + 48),
-                  ld32(b + 128), ld8(b + 132), ld32(b + 144), ld8(b + 148), ld32(b + 160), ld8(b + 164),
-                  ld32(b + 176), ld8(b + 180), ld32(b + 192), ld8(b + 196), ld32(b + 208), ld8(b + 212),
+                  base[0], mask[0], base[1], mask[1], base[2], mask[2],
+                  base[3], mask[3], base[4], mask[4], base[5], mask[5],
                   st.rescues, st.turns);
         }
     }

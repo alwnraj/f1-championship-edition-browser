@@ -48,7 +48,7 @@ Current status: Automatic pit stops implemented and tested. See the latest verif
     - `verify_invariants.py` (22/22), `flags.py --check`, `patches.py --check`, `deploy/deploy.py --dry-run`, `tools/protocol_conformance.mjs` (35/35) passed; `deploy/test_worker.mjs` passed 60/61 (one unrelated `serve.py` Python-version check).
   - Still to verify on physical hardware:
     - Live physical 8BitDo Pro 2 pit-stop run to visually confirm the new `PIT CREW` OSD card inside the pit box and confirm the `L2`/`R2` trigger fixes end-to-end on real hardware (an attempted follow-up run froze at `t=104.6 s` due to the separate `geom_op0` deadlock below before reaching the pits).
-  - Known separate issue noted (ON HOLD per user — do not fix unless asked): SPU `geom_op0` deadlock reproduced twice (`t=740.4 s` in user telemetry log and `t=104.6 s` in live capture `pro2_capture_v2`, `pc=05c88`, `line=10414e80`, `spu1 idx=271`, `spu4 idx=266`, `w4=1250`, `w12=1251`, `recs=1240:ff,240:fe,1248:c0,1248:e0,240:fe,0:00`), proving non-atomic 16-byte DMA tearing on `B + 128` in `src/runtime/spu.cpp:688-695`.
+  - Earlier geometry issue (subsequently addressed on 2026-12-16): SPU `geom_op0` deadlock reproduced twice (`t=740.4 s` in user telemetry log and `t=104.6 s` in live capture `pro2_capture_v2`, `pc=05c88`, `line=10414e80`, `spu1 idx=271`, `spu4 idx=266`, `w4=1250`, `w12=1251`, `recs=1240:ff,240:fe,1248:c0,1248:e0,240:fe,0:00`), proving non-atomic 16-byte DMA tearing on `B + 128` in `src/runtime/spu.cpp:688-695`.
   - Next priority requested by user: implement **Automatic Pit Stops** (QTE-free pit-stop mode using F1CE's native automatic pit-stop path `sub_00121870` while keeping MFD tyre selection, refuelling, and repairs); see `HANDOFF_PITSTOP.md` for located PPU entry points (`sub_00151640`, `TOC - 21952`). All background tasks/servers shut down cleanly.
 
 - Local PS3_GAME linked under game/; disc executables decrypted and translated successfully.
@@ -67,3 +67,14 @@ Current status: Automatic pit stops implemented and tested. See the latest verif
 - On the same build, selecting Interactive in O restored the retail countdown and keyboard `PIT CREW` guide. With prompts left to time out, SOFT mounted via `lr=0x5F84DC`, fuel reached 90 kg, the wing was repaired and keyboard control returned on the exit road.
 - Capped human Automatic service at four seconds at 0x1516E0. Interlagos Chrome retest measured 4.0 seconds between sampled service and release states (HUD 4.6 on pull-away), SOFT via 0x121A34, fuel 47.07 → 90 kg, wear reset and test-set front wing repaired. Rebuilt WASM and passed make test.
 - Shortened Automatic service to 3 seconds and accelerated lane travel for the player. Final Interlagos Chrome run measured 12.2 seconds from takeover to handback including service. Checked SOFT mount, refuelling, test-set wing repair, keyboard handback and acceleration. Other circuits and pit traffic remain untested. Rebuilt WASM and passed make test.
+
+## 2026-12-16 · Geometry completion and race retests
+
+- Synchronized the six completion records using the existing 128-byte line lock. The 16-byte PUT now increments the line generation and wakes waiters. Queue callbacks stay outside the lock. The watchdog reports the first 24 mask bits per worker.
+- A two-thread test forced a read after the first four bytes of a record write. It observed six torn records before the change and zero after it. The harness used the extracted DMA branches with a deliberately split copy.
+- Local Chrome with the RSX change retained completed five three-lap Quick Races using AI driving and the 5% test override. Suzuka with Schumacher finished twice on Lite 480p at the 60 fps setting. Canada with Button finished on Medium 720p at the 60 fps setting. Both finished on Lite 576p at 30 fps. No geometry stall warnings or RSX fatals appeared in these runs. One additional Canada attempt timed out in the pause menu and was rerun in a fresh session. Longer races remain unverified.
+
+## 2026-12-16 · RSX command publication
+
+- The RSX parser now waits when a top-level jump crosses the published end of a streamed command list. Nested calls can still execute outside that range. Compile-time checks cover the Canada and Suzuka failure addresses, a nested call and a released slot.
+- All seven archived fatal traces triggered the new boundary check. Four Canada and two Suzuka launch retests ran past the previous failure points without an RSX fatal. The geometry stalls observed in longer runs were addressed separately above.

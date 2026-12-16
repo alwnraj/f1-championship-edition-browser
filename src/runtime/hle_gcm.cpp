@@ -962,6 +962,18 @@ FORCE_INLINE void count_nop(u32 get) {
     }
 }
 
+// A forward jump can skip over PUT while the PPU streams the list. Equality
+// alone then lets GET run through the closing jump into an unpublished frame.
+// Bound only the top-level list (same 4 MiB window as the snapshot watcher).
+// A CALL may legitimately execute beyond PUT and return to the published range.
+constexpr bool fifo_wait(u32 lo, u32 get, u32 put, u32 depth) {
+    return get == put || (!depth && lo && lo <= put && put < get && get - lo < 0x400000);
+}
+static_assert(fifo_wait(0x55d100, 0x73c5d0, 0x72d2e0, 0)); // Canada, before slot 0x10000
+static_assert(fifo_wait(0x044100, 0x240e80, 0x1b5390, 0)); // Suzuka, before slot 0x13000
+static_assert(!fifo_wait(0x044100, 0x240e80, 0x1b5390, 1));
+static_assert(!fifo_wait(0x55d100, 0x73c5d0, 0x10060, 0));
+
 void rsx_parse() {
     if (g_rq_on) {
         set_thread_name("rsx parse");
@@ -991,7 +1003,7 @@ void rsx_parse() {
             last_put = put;
         }
         static LineWait lw;
-        if (put == get) {
+        if (fifo_wait(g_last_list.load(std::memory_order_relaxed), get, put, rsx_state.call_depth)) {
             flush_pending();
             rq_publish();   // (the renderer writes the lazy reports while it has nothing to run)
             if (!g_rq_on) rsx::zpass_service();
@@ -1007,7 +1019,7 @@ void rsx_parse() {
                 else line_wait_block(lw, 1);
             }
             g_rsx_idle_us += time_usec() - t;
-            if (ld32(g.control_addr) != ld32(g.control_addr + 4)) {
+            if (ld32(g.control_addr) != put || ld32(g.control_addr + 4) != get) {
                 idle_since = 0;
                 if (lw.armed) line_wait_release(lw);
             }

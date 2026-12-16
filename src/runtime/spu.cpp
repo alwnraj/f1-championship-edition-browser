@@ -685,13 +685,27 @@ void SPUThread::dma(u32 cmd) {
         case 0x20: case 0x21: case 0x22: case 0x28: case 0x29: case 0x2A:   // PUT[B|F] (+ S variants)
             joblist_spu_write(name.c_str(), pc, ea, ls + lsa, size, ls);
             if (guest_write_ok(ea, size, "SPU DMA put")) {
-                memcpy(gmem(ea), ls + lsa, size);
-                guest_written(ea, size);
+                // Geometry op0 publishes one of six 16-byte completion records.
+                // Pair with the 96-byte GET below: a new base with an old mask
+                // can advance the completion window past a job still running.
+                if (size == 16 && !(ea & 15) && (ea & 127) < 96) {
+                    std::lock_guard lk(atomic_lock(ea));
+                    memcpy(gmem(ea), ls + lsa, size);
+                    line_written(ea);
+                } else {
+                    memcpy(gmem(ea), ls + lsa, size);
+                    guest_written(ea, size);
+                }
                 geom_put_check(ea, size);
             }
             break;
         case 0x40: case 0x41: case 0x42: case 0x48: case 0x49: case 0x4A:   // GET[B|F]
-            write_ls(lsa, gmem(ea), size);
+            if (size == 96 && !(ea & 127)) {
+                std::lock_guard lk(atomic_lock(ea));
+                write_ls(lsa, gmem(ea), size);
+            } else {
+                write_ls(lsa, gmem(ea), size);
+            }
             break;
         case 0x24: case 0x25: case 0x26: case 0x44: case 0x45: case 0x46: {  // list PUT/GET
             u32 tag = mfc_tag & 31;

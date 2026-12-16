@@ -7,7 +7,7 @@ Local F1 Championship Edition browser build. Automatic pit service is implemente
 - Do not use subagents. Do not overengineer. Do not make changes for questions alone.
 - When downloading packages, choose versions at least two weeks old; do not install the latest packages.
 - Preserve existing uncommitted changes, supplied PS3 game files (`game/PS3_GAME`), existing user profiles (`8090`/`8091`), 8BitDo Pro 2 support, and single-key WASD-focused keyboard controls. Do not publish or commit game data or derived executable files.
-- **Do NOT touch the `geom_op0` / `spu.cpp` freeze yet** unless the user asks — they explicitly asked to keep a note of it and work **only** on Automatic Pit Stops next.
+- The user subsequently authorized the geometry deadlock fix. See the local retest below.
 
 ## Current state
 - Working project: `browser-lite/` (HEAD `0d6421d` + uncommitted changes; inspect `git status`, do not reset).
@@ -50,8 +50,8 @@ Local F1 Championship Edition browser build. Automatic pit service is implemente
 - Runtime logged `mfd: pit stop mounting SOFT tyres (type=0 comp=1, lr=0x121A34)`. Fuel rose 47.02 → 90 kg, sampled tyre wear fell ~2% → 0%, dry compound changed 0 → 1 and the stop count rose 0 → 1. The car left the box, traversed the lane, returned control (`[qa] drive 1`) and accelerated under W from 16.7 to 48.6 m/s. The scripted driver continued straight into the wall after handback. A clean rejoin of the racing line was not tested.
 - The final Automatic run did not test collision-generated damage, physical gamepad input, other race modes, penalties or repeated stops. An earlier attempt froze before racing. No changes were made to the separate SPU issue.
 
-## Known separate issue (ON HOLD — do not fix unless user asks)
+## Geometry completion deadlock · local fix 2026-12-16
 - **SPU `geom_op0` deadlock** (`pc=05c88`, `line=0x10414e80`, `res=0x10414f80`):
   - Reproduced twice: once at `t=740.4 s` (~12.3 min, `idx=392..400`, `w4=391`, `w12=968`) and once at `t=104.6 s` in live capture `pro2_capture_v2` (`spu1 idx=271`, `spu4 idx=266`, `w4=1250`, `w12=1251`, `recs=1240:ff,240:fe,1248:c0,1248:e0,240:fe,0:00`).
-  - Root cause proven: non-atomic `memcpy` tearing in `src/runtime/spu.cpp:688-695` between concurrent 16-byte `PUT` (`geom_op0.cpp:320`) and `0x60`-byte `GET` (`geom_op0.cpp:205,311`) on `B + 128` (`0x10414f00`) under WebAssembly pthreads on ARM64, causing phantom done bits to advance `base` past active jobs and trap workers forever on unsigned `idx - base > 95` underflow (`geom_op0.cpp:252-254`).
-  - Minimal fix when requested: make aligned 16-byte/done-record DMA on `B + 128` quadword-atomic (e.g., via `atomic_lock`) in `src/runtime/spu.cpp`, and log `q[5..6]` in `hle_geom.cpp:1180`.
+  - A torn DMA read can pair a new base with an old job mask. The combined completion window can then advance past an unfinished job, leaving its unsigned index difference outside the allowed range.
+  - The aligned 96-byte GET and each corresponding 16-byte PUT now share the reservation lock in `SPUThread::dma`. The stall log captures three mask bytes per record. Five three-lap Chrome runs completed across Canada and Suzuka. See `progress.md` for scope and limitations.
